@@ -1,0 +1,55 @@
+"""Measure the router service on AWS: latency (cold/warm), throughput at
+1/2/4/8 concurrent clients, and its own cost per 1,000 routed queries.
+Standard library only (runs in AWS CloudShell)."""
+import argparse, gzip, json, statistics, threading, time, urllib.request
+
+def call(url, prompt):
+    req = urllib.request.Request(url, data=json.dumps({"prompt": prompt}).encode(),
+                                 headers={"Content-Type": "application/json"}, method="POST")
+    t = time.perf_counter()
+    with urllib.request.urlopen(req, timeout=30) as r:
+        body = json.loads(r.read())
+    return (time.perf_counter() - t) * 1000, body
+
+def pct(xs, p):
+    xs = sorted(xs); return xs[min(len(xs) - 1, int(round(p / 100 * (len(xs) - 1))))]
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--url", required=True); ap.add_argument("--test", required=True)
+    ap.add_argument("--n", type=int, default=400); ap.add_argument("--out", default="loadtest.json")
+    ap.add_argument("--memory_mb", type=int, default=512)
+    a = ap.parse_args()
+    prompts = [json.loads(l)["prompt"] for l in gzip.open(a.test, "rt", encoding="utf-8")][:a.n]
+    res = {}
+    lat, rms, colds, models = [], [], 0, {}
+    for p in prompts:                       # sequential run
+        ms, b = call(a.url, p)
+        lat.append(ms); rms.append(b["router_ms"]); colds += b["cold_start"]
+        models[b["model"]] = models.get(b["model"], 0) + 1
+    warm_lat = lat[1:] if colds else lat
+    res["sequential"] = {"n": len(lat), "client_p50_ms": pct(warm_lat, 50), "client_p95_ms": pct(warm_lat, 95),
+                         "client_mean_ms": statistics.mean(warm_lat), "first_call_ms": lat[0],
+                         "router_compute_mean_ms": statistics.mean(rms[1:] if colds else rms),
+                         "router_compute_p95_ms": pct(rms, 95), "cold_starts": colds, "routed_to": models}
+    for workers in (1, 2, 4, 8):           # scalability
+        sub = prompts[:200]; out = []; lock = threading.Lock(); it = iter(sub)
+        def worker():
+            while True:
+                with lock:
+                    p = next(it, None)
+                if p is None: return
+                ms, _ = call(a.url, p)
+                with lock: out.append(ms)
+        t = time.perf_counter(); th = [threading.Thread(target=worker) for _ in range(workers)]
+        [x.start() for x in th]; [x.join() for x in th]; wall = time.perf_counter() - t
+        res[f"concurrency_{workers}"] = {"requests": len(out), "wall_s": wall, "throughput_rps": len(out) / wall,
+                                         "p50_ms": pct(out, 50), "p95_ms": pct(out, 95)}
+    # cost of the routing service itself (us-east-1 list prices)
+    gb_s = a.memory_mb / 1024 * max(1.0, res["sequential"]["router_compute_mean_ms"]) / 1000
+    per_req = gb_s * 0.0000166667 + 0.20 / 1e6   # Lambda compute + request price (Function URLs add no charge)
+    res["router_cost_per_1k_usd_upper_bound"] = per_req * 1000
+    json.dump(res, open(a.out, "w"), indent=2); print(json.dumps(res, indent=2))
+
+if __name__ == "__main__":
+    main()
