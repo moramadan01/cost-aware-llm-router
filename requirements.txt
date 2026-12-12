@@ -1,0 +1,7 @@
+# training/evaluation (same versions as the SageMaker scikit-learn 1.2-1 container)
+numpy
+scipy
+pandas
+scikit-learn>=1.2
+matplotlib
+# the Lambda router itself needs only the Python standard library + boto3 (bundled in Lambda)
