@@ -1,15 +1,23 @@
 """Measure the router service on AWS: latency (cold/warm), throughput at
 1/2/4/8 concurrent clients, and its own cost per 1,000 routed queries.
 Standard library only (runs in AWS CloudShell)."""
-import argparse, gzip, json, statistics, threading, time, urllib.request
+import argparse, gzip, json, statistics, threading, time, urllib.error, urllib.request
+
+THROTTLED = [0]   # HTTP 429 answers (Lambda concurrency limit of the account); the request is retried
 
 def call(url, prompt):
-    req = urllib.request.Request(url, data=json.dumps({"prompt": prompt}).encode(),
-                                 headers={"Content-Type": "application/json"}, method="POST")
+    data = json.dumps({"prompt": prompt}).encode()
     t = time.perf_counter()
-    with urllib.request.urlopen(req, timeout=30) as r:
-        body = json.loads(r.read())
-    return (time.perf_counter() - t) * 1000, body
+    for attempt in range(20):
+        req = urllib.request.Request(url, data=data, headers={"Content-Type": "application/json"}, method="POST")
+        try:
+            with urllib.request.urlopen(req, timeout=30) as r:
+                body = json.loads(r.read())
+            return (time.perf_counter() - t) * 1000, body
+        except urllib.error.HTTPError as e:
+            if e.code != 429: raise
+            THROTTLED[0] += 1; time.sleep(min(2.0, 0.05 * 2 ** attempt))
+    raise RuntimeError("still throttled after 20 retries")
 
 def pct(xs, p):
     xs = sorted(xs); return xs[min(len(xs) - 1, int(round(p / 100 * (len(xs) - 1))))]
@@ -60,6 +68,7 @@ def main():
         per_req = hourly / 3600 / best_rps            # at the measured throughput of the minimum fleet
     res["router_cost_per_1k_usd_upper_bound"] = per_req * 1000
     res["cost_model"] = a.cost
+    res["throttled_retries"] = THROTTLED[0]
     json.dump(res, open(a.out, "w"), indent=2); print(json.dumps(res, indent=2))
 
 if __name__ == "__main__":
