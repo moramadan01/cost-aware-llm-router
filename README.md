@@ -110,7 +110,8 @@ details in `results/aws_run_20261219T173736Z/summary.md`):
 | Lambda + Function URL (512 MB) | 23.2 ms | 38.7 ms | 42 / 81 / 106 / 61* | $0.0002 |
 
 \* the new account allows 10 concurrent Lambda executions; the Function URL answered HTTP 429 and the client retried 145 requests.
-Under sustained load the target-tracking alarm scaled the Auto Scaling group from 2 to 4 instances (17:51 UTC, 19 December).
+Under sustained load the target-tracking alarm scaled the Auto Scaling group from 2 to 4 instances (first at 17:51 UTC; again in the
+8-minute soak with 16 clients: 159,263 requests, desired 2 -> 4 after ~5.5 min, median 26 ms -> 21 ms).
 
 
 Reproducibility: seed 42 for the split and the random baseline; λ and the ridge α are chosen on validation only;
