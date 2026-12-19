@@ -19,7 +19,7 @@ def main():
     ap.add_argument("--url", required=True); ap.add_argument("--test", required=True)
     ap.add_argument("--n", type=int, default=400); ap.add_argument("--out", default="loadtest.json")
     ap.add_argument("--memory_mb", type=int, default=512)
-    ap.add_argument("--cost", choices=["lambda", "ec2"], default="lambda")
+    ap.add_argument("--cost", choices=["lambda", "ec2", "fargate"], default="lambda")
     a = ap.parse_args()
     prompts = [json.loads(l)["prompt"] for l in gzip.open(a.test, "rt", encoding="utf-8")][:a.n]
     res = {}
@@ -50,6 +50,10 @@ def main():
     if a.cost == "lambda":
         gb_s = a.memory_mb / 1024 * max(1.0, res["sequential"]["router_compute_mean_ms"]) / 1000
         per_req = gb_s * 0.0000166667 + 0.20 / 1e6   # Lambda compute + request price (Function URLs add no charge)
+    elif a.cost == "fargate":
+        hourly = 2 * (0.25 * 0.04048 + 0.5 * 0.004445) + 0.0225 + 0.008   # 2 tasks (0.25 vCPU, 0.5 GB) + ALB
+        best_rps = max(res[f"concurrency_{w}"]["throughput_rps"] for w in (1, 2, 4, 8))
+        per_req = hourly / 3600 / best_rps
     else:
         hourly = 2 * 0.0104 + 0.0225 + 0.008          # 2 x t3.micro + ALB hour + 1 LCU (us-east-1 list prices)
         best_rps = max(res[f"concurrency_{w}"]["throughput_rps"] for w in (1, 2, 4, 8))
