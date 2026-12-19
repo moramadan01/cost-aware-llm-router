@@ -3,7 +3,8 @@ Description: >
   CS489 cost-aware LLM router. Own VPC across two Availability Zones (public and private subnets,
   internet gateway, NAT gateway, S3 gateway endpoint), versioned private S3 bucket, router served by
   EC2 instances in an Auto Scaling group behind an Application Load Balancer, the same router on
-  AWS Lambda with a Function URL, a CloudWatch dashboard, log groups and alarms.
+  AWS Lambda with a Function URL, the same router as a container on ECS Fargate (image in ECR),
+  a CloudWatch dashboard, log groups and alarms.
   IAM roles are the AWS Academy LabRole / LabInstanceProfile (the sandbox does not allow creating roles).
 
 Parameters:
@@ -29,10 +30,21 @@ Parameters:
   LambdaRoleName:
     Type: String
     Default: LabRole
+  EnableContainers:
+    Type: String
+    AllowedValues: ["true", "false"]
+    Default: "false"
+    Description: true = ECR repository + ECS Fargate service. Needs ecr:CreateRepository, ecs:CreateCluster and a role that ecs-tasks can assume, which the AWS Academy Cloud Foundations sandbox denies; use in a normal account or the Learner Lab.
+  ImageUri:
+    Type: String
+    Default: ""
+    Description: ECR image of the router container (built and pushed by deploy/run_all.sh); empty = no ECS service.
 
 Conditions:
   App: !Equals [!Ref DeployApp, "true"]
   HasKey: !Not [!Equals [!Ref KeyName, ""]]
+  Repo: !Equals [!Ref EnableContainers, "true"]
+  Containers: !And [!Condition App, !Condition Repo, !Not [!Equals [!Ref ImageUri, ""]]]
 
 Resources:
   # ---------------- Network ----------------
@@ -126,6 +138,26 @@ Resources:
       ServiceName: !Sub com.amazonaws.${AWS::Region}.s3
       VpcEndpointType: Gateway
       RouteTableIds: [!Ref PrivateRouteTable, !Ref PublicRouteTable]
+      # least privilege for everything inside the VPC: only our bucket, plus the read-only buckets that
+      # Amazon Linux package repos and ECR image layers are served from
+      PolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Sid: OurBucketOnly
+            Effect: Allow
+            Principal: "*"
+            Action: [s3:GetObject, s3:PutObject, s3:ListBucket]
+            Resource:
+              - !Sub arn:aws:s3:::cs489-router-${AWS::AccountId}-${AWS::Region}
+              - !Sub arn:aws:s3:::cs489-router-${AWS::AccountId}-${AWS::Region}/*
+          - Sid: OsPackagesAndEcrLayersReadOnly
+            Effect: Allow
+            Principal: "*"
+            Action: s3:GetObject
+            Resource:
+              - !Sub arn:aws:s3:::al2023-repos-${AWS::Region}-*/*
+              - !Sub arn:aws:s3:::amazonlinux-2-repos-${AWS::Region}/*
+              - !Sub arn:aws:s3:::prod-${AWS::Region}-starport-layer-bucket/*
 
   AlbSecurityGroup:
     Type: AWS::EC2::SecurityGroup
@@ -177,6 +209,38 @@ Resources:
             Transitions: [{StorageClass: STANDARD_IA, TransitionInDays: 30}]
       Tags: [{Key: Project, Value: CS489}]
 
+  DataBucketPolicy:
+    Type: AWS::S3::BucketPolicy
+    Properties:
+      Bucket: !Ref DataBucket
+      PolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Sid: DenyInsecureTransport
+            Effect: Deny
+            Principal: "*"
+            Action: s3:*
+            Resource: [!GetAtt DataBucket.Arn, !Sub "${DataBucket.Arn}/*"]
+            Condition: {Bool: {aws:SecureTransport: "false"}}
+          - Sid: DenyOtherAccounts
+            Effect: Deny
+            Principal: "*"
+            Action: s3:*
+            Resource: [!GetAtt DataBucket.Arn, !Sub "${DataBucket.Arn}/*"]
+            Condition: {StringNotEquals: {aws:PrincipalAccount: !Ref AWS::AccountId}}
+
+  # ---------------- Container registry ----------------
+  RouterRepository:
+    Type: AWS::ECR::Repository
+    Condition: Repo
+    Properties:
+      RepositoryName: cs489-router
+      EmptyOnDelete: true
+      ImageScanningConfiguration: {ScanOnPush: true}
+      ImageTagMutability: MUTABLE
+      LifecyclePolicy:
+        LifecyclePolicyText: '{"rules":[{"rulePriority":1,"description":"keep last 5 images","selection":{"tagStatus":"any","countType":"imageCountMoreThan","countNumber":5},"action":{"type":"expire"}}]}'
+
   # ---------------- Monitoring ----------------
   AlarmTopic:
     Type: AWS::SNS::Topic
@@ -187,6 +251,10 @@ Resources:
   TrainerLogGroup:
     Type: AWS::Logs::LogGroup
     Properties: {LogGroupName: /cs489/trainer, RetentionInDays: 14}
+  FargateLogGroup:
+    Type: AWS::Logs::LogGroup
+    Condition: Repo
+    Properties: {LogGroupName: /cs489/router-fargate, RetentionInDays: 14}
 
   # ---------------- Application (after training) ----------------
   AppLaunchTemplate:
@@ -270,6 +338,82 @@ Resources:
       Port: 80
       Protocol: HTTP
       DefaultActions: [{Type: forward, TargetGroupArn: !Ref AppTargetGroup}]
+  # ---------------- Containers: ECS on Fargate behind the same ALB (path /fargate/*) ----------------
+  EcsCluster:
+    Type: AWS::ECS::Cluster
+    Condition: Containers
+    Properties:
+      ClusterName: cs489-router-cluster
+      ClusterSettings: [{Name: containerInsights, Value: enabled}]
+  FargateTaskDefinition:
+    Type: AWS::ECS::TaskDefinition
+    Condition: Containers
+    Properties:
+      Family: cs489-router
+      RequiresCompatibilities: [FARGATE]
+      NetworkMode: awsvpc
+      Cpu: "256"
+      Memory: "512"
+      RuntimePlatform: {OperatingSystemFamily: LINUX, CpuArchitecture: X86_64}
+      ExecutionRoleArn: !Sub arn:aws:iam::${AWS::AccountId}:role/${LambdaRoleName}
+      TaskRoleArn: !Sub arn:aws:iam::${AWS::AccountId}:role/${LambdaRoleName}
+      ContainerDefinitions:
+        - Name: router
+          Image: !Ref ImageUri
+          Essential: true
+          PortMappings: [{ContainerPort: 8080, Protocol: tcp}]
+          Environment:
+            - {Name: MODEL_BUCKET, Value: !Ref DataBucket}
+            - {Name: MODEL_PREFIX, Value: models/router/}
+            - {Name: AWS_DEFAULT_REGION, Value: !Ref AWS::Region}
+          LogConfiguration:
+            LogDriver: awslogs
+            Options:
+              awslogs-group: !Ref FargateLogGroup
+              awslogs-region: !Ref AWS::Region
+              awslogs-stream-prefix: router
+  FargateTargetGroup:
+    Type: AWS::ElasticLoadBalancingV2::TargetGroup
+    Condition: Containers
+    Properties:
+      Name: cs489-router-fargate-tg
+      VpcId: !Ref Vpc
+      Protocol: HTTP
+      Port: 8080
+      TargetType: ip
+      HealthCheckPath: /health
+      HealthCheckIntervalSeconds: 15
+      HealthyThresholdCount: 2
+      TargetGroupAttributes:
+        - {Key: deregistration_delay.timeout_seconds, Value: "30"}
+  FargateListenerRule:
+    Type: AWS::ElasticLoadBalancingV2::ListenerRule
+    Condition: Containers
+    Properties:
+      ListenerArn: !Ref AppListener
+      Priority: 10
+      Conditions: [{Field: path-pattern, PathPatternConfig: {Values: ["/fargate/*", "/fargate"]}}]
+      Actions: [{Type: forward, TargetGroupArn: !Ref FargateTargetGroup}]
+  FargateService:
+    Type: AWS::ECS::Service
+    Condition: Containers
+    DependsOn: [FargateListenerRule, PrivateDefaultRoute, S3Endpoint]
+    Properties:
+      ServiceName: cs489-router-fargate
+      Cluster: !Ref EcsCluster
+      LaunchType: FARGATE
+      DesiredCount: 2
+      TaskDefinition: !Ref FargateTaskDefinition
+      HealthCheckGracePeriodSeconds: 60
+      DeploymentConfiguration:
+        DeploymentCircuitBreaker: {Enable: true, Rollback: true}
+      NetworkConfiguration:
+        AwsvpcConfiguration:
+          AssignPublicIp: DISABLED
+          Subnets: [!Ref PrivateSubnet1, !Ref PrivateSubnet2]
+          SecurityGroups: [!Ref AppSecurityGroup]
+      LoadBalancers: [{ContainerName: router, ContainerPort: 8080, TargetGroupArn: !Ref FargateTargetGroup}]
+
   AppAutoScalingGroup:
     Type: AWS::AutoScaling::AutoScalingGroup
     Condition: App
@@ -421,7 +565,9 @@ Resources:
             "metrics":[["AWS/ApplicationELB","HealthyHostCount","TargetGroup","${Tg}","LoadBalancer","${Lb}"],[".","UnHealthyHostCount",".",".",".","."]]}},
            {"type":"metric","x":12,"y":12,"width":12,"height":6,"properties":{"title":"Lambda router: invocations, errors, duration","region":"${AWS::Region}","period":60,
             "metrics":[["AWS/Lambda","Invocations","FunctionName","${Fn}",{"stat":"Sum"}],[".","Errors",".",".",{"stat":"Sum"}],[".","Duration",".",".",{"stat":"Average","yAxis":"right"}]]}},
-           {"type":"alarm","x":0,"y":18,"width":24,"height":3,"properties":{"title":"Alarms","alarms":["${A1}","${A2}","${A3}","${A4}"]}}
+           {"type":"metric","x":0,"y":18,"width":24,"height":6,"properties":{"title":"ECS Fargate router: CPU and memory (%)","region":"${AWS::Region}","stat":"Average","period":60,
+            "metrics":[["AWS/ECS","CPUUtilization","ServiceName","cs489-router-fargate","ClusterName","cs489-router-cluster"],[".","MemoryUtilization",".",".",".","."]]}},
+           {"type":"alarm","x":0,"y":24,"width":24,"height":3,"properties":{"title":"Alarms","alarms":["${A1}","${A2}","${A3}","${A4}"]}}
           ]}
         - Lb: !GetAtt AppLoadBalancer.LoadBalancerFullName
           Tg: !GetAtt AppTargetGroup.TargetGroupFullName
@@ -448,3 +594,9 @@ Outputs:
   AutoScalingGroup:
     Condition: App
     Value: !Ref AppAutoScalingGroup
+  RepositoryUri:
+    Condition: Repo
+    Value: !GetAtt RouterRepository.RepositoryUri
+  FargateUrl:
+    Condition: Containers
+    Value: !Sub http://${AppLoadBalancer.DNSName}/fargate/route
