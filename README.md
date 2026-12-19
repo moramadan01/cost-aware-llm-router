@@ -22,7 +22,18 @@ Team: Mohamed Ramadan Sobhi (246813) · Yasmin Hamada (247057) — MSA Universit
 - **AWS Lambda** `cs489-llm-router` + Function URL: the same router code, serverless.
 - **CloudWatch**: dashboard `cs489-router`, log groups `/cs489/router-app`, `/cs489/trainer`, `/aws/lambda/cs489-llm-router`,
   alarms on 5xx, unhealthy hosts, p95 latency and Lambda errors (SNS topic `cs489-router-alarms`).
-- **IAM**: instance profile `LabInstanceProfile` (EC2) and role `LabRole` (Lambda); no access keys in code or in this repo.
+- **IAM and access control**: EC2 uses the instance profile `LabInstanceProfile`, Lambda uses the role `LabRole`; all calls use
+  temporary role credentials and there are no access keys in the code or this repository. Least privilege is enforced with the
+  controls the sandbox allows: the **S3 gateway endpoint policy** lets anything inside the VPC reach only our bucket (plus the
+  read-only Amazon Linux package and ECR layer buckets); the **bucket policy** denies non-TLS requests and any principal outside
+  this account; security groups open only the needed ports. Each team member works under their own AWS Academy federated
+  identity (`voclabs/user…=<student e-mail>`), so CloudTrail attributes every action to a person. The AWS Academy sandbox denies
+  `iam:CreateUser`, `iam:CreateRole`, `iam:CreatePolicy` and `iam:PutRolePolicy` (tested, screenshots in the submission), so
+  per-member IAM users and a dedicated Lambda role cannot be created there; the least-privilege policy we would attach in a
+  normal account is `cfn/least_privilege_policy.json`.
+- **Containers (optional)**: `app/Dockerfile` packages the same router; with `EnableContainers=true` the template adds an ECR
+  repository and an ECS Fargate service behind the ALB (path `/fargate/*`). Run with `CONTAINERS=1 bash deploy/run_all.sh` in an
+  account that allows ECR and ECS; the Cloud Foundations sandbox denies `ecr:CreateRepository` and `ecs:CreateCluster`.
   The AWS Academy sandbox does not allow creating roles, users or policies, so a least-privilege policy is documented in
   `cfn/least_privilege_policy.json` but cannot be attached there.
 
@@ -33,6 +44,7 @@ Team: Mohamed Ramadan Sobhi (246813) · Yasmin Hamada (247057) — MSA Universit
 - `src/train_eval.py` – baselines + proposed router, λ/α tuned on validation, metrics and model files
 - `deploy/ec2_job.sh` – EC2 user data for the training job
 - `app/server.py` – router web server for the Auto Scaling group (wraps `lambda_router/handler.py`)
+- `app/Dockerfile` – container image of the same server (ECR / ECS Fargate, optional)
 - `lambda_router/` – Lambda handler (standard library + boto3)
 - `deploy/run_all.sh` – end-to-end deployment and every experiment
 - `deploy/loadtest.py` – latency, throughput (1/2/4/8 clients) and serving cost
