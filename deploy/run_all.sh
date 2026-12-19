@@ -4,12 +4,15 @@
 # [1] CloudFormation stack, phase 1: VPC (2 AZs, public/private subnets, IGW, NAT, S3 endpoint), security groups,
 #     versioned private S3 bucket, log groups, SNS alarm topic
 # [2] dataset + code to S3 (raw/ code/)
-# [3] EC2 training job in a PRIVATE subnet (t3.medium, LabInstanceProfile, user data, self-terminates)
+# [3] EC2 training job in a PRIVATE subnet (t3.medium, own least-privilege instance profile, user data, self-terminates)
 # [4] CloudFormation stack, phase 2: ALB + Auto Scaling group of router instances (2 AZs), Lambda + Function URL,
 #     CloudWatch dashboard and alarms
 # [5] experiments: Lambda load test, ALB load test, sustained ALB load to show scaling; results to s3://BUCKET/results/RUN/
 set -euo pipefail
-export AWS_DEFAULT_REGION=${AWS_DEFAULT_REGION:-us-east-1}
+export AWS_DEFAULT_REGION=${AWS_DEFAULT_REGION:-${AWS_REGION:-us-east-1}}
+IAM_MODE=${IAM_MODE:-own}                     # own = least-privilege roles + IAM users (normal account); lab = AWS Academy sandbox
+[ "$IAM_MODE" = "own" ] && CONTAINERS=${CONTAINERS:-1}
+CAPS="--capabilities CAPABILITY_NAMED_IAM"
 STACK=${STACK:-cs489-router}
 RUN=$(date -u +%Y%m%dT%H%M%SZ)
 SOAK_SECONDS=${SOAK_SECONDS:-600}
@@ -27,7 +30,7 @@ out() { aws cloudformation describe-stacks --stack-name $STACK --query "Stacks[0
 
 echo "== [1] CloudFormation phase 1: network, storage, monitoring"
 aws cloudformation deploy --stack-name $STACK --template-file cfn/stack.yaml \
-  --parameter-overrides DeployApp=false KeyName=$KEY --no-fail-on-empty-changeset
+  --parameter-overrides DeployApp=false KeyName=$KEY IamMode=$IAM_MODE --no-fail-on-empty-changeset $CAPS
 BUCKET=$(out BucketName); SUBNET=$(out PrivateSubnet1); SG=$(out TrainerSecurityGroup)
 echo "bucket $BUCKET  private subnet $SUBNET  trainer SG $SG"
 
@@ -45,7 +48,7 @@ IMAGE=""
 if [ "${CONTAINERS:-0}" = "1" ]; then   # not in the Cloud Foundations sandbox: ECR/ECS are denied there
   echo "== [2b] container image: docker build in CloudShell, push to Amazon ECR"
   aws cloudformation deploy --stack-name $STACK --template-file cfn/stack.yaml \
-    --parameter-overrides DeployApp=false KeyName=$KEY EnableContainers=true --no-fail-on-empty-changeset
+    --parameter-overrides DeployApp=false KeyName=$KEY IamMode=$IAM_MODE EnableContainers=true --no-fail-on-empty-changeset $CAPS
   REPO=$(out RepositoryUri)
   aws ecr get-login-password | docker login --username AWS --password-stdin "${REPO%%/*}"
   docker build -t "$REPO:$RUN" -f app/Dockerfile /tmp/app && docker push "$REPO:$RUN"
@@ -61,13 +64,15 @@ if aws s3 ls "s3://$BUCKET/models/router/router_weights.bin" >/dev/null 2>&1 && 
 else
   AMI=$(aws ssm get-parameter --name /aws/service/ami-amazon-linux-latest/al2023-ami-kernel-default-x86_64 --query Parameter.Value --output text)
   sed -e "s/__BUCKET__/$BUCKET/" -e "s/__RUN__/$RUN/" deploy/ec2_job.sh > /tmp/userdata.sh
+  for try in 1 2 3 4 5 6; do   # a new instance profile can take a few seconds to become usable
   IID=$(aws ec2 run-instances --image-id "$AMI" --instance-type ${INSTANCE:-t3.medium} --key-name $KEY \
     --subnet-id $SUBNET --security-group-ids $SG \
-    --iam-instance-profile Name=LabInstanceProfile --user-data file:///tmp/userdata.sh \
+    --iam-instance-profile Name=$(out TrainerInstanceProfileName) --user-data file:///tmp/userdata.sh \
     --instance-initiated-shutdown-behavior terminate --metadata-options HttpTokens=required \
     --block-device-mappings '[{"DeviceName":"/dev/xvda","Ebs":{"VolumeSize":16,"VolumeType":"gp3","Encrypted":true}}]' \
     --tag-specifications "ResourceType=instance,Tags=[{Key=Name,Value=cs489-router-trainer},{Key=Project,Value=CS489}]" \
-    --query 'Instances[0].InstanceId' --output text)
+    --query 'Instances[0].InstanceId' --output text) && break
+  sleep 10; done
   echo "instance $IID (AMI $AMI) – waiting for s3://$BUCKET/results/$RUN/_DONE"
   for i in $(seq 1 90); do
     aws s3 ls "s3://$BUCKET/results/$RUN/_DONE" >/dev/null 2>&1 && break
@@ -80,7 +85,7 @@ if [ "$IID" != "reused" ]; then aws s3 sync "s3://$BUCKET/results/$RUN/" /tmp/ou
 
 echo "== [4] CloudFormation phase 2: ALB + Auto Scaling group, Lambda, dashboard, alarms"
 aws cloudformation deploy --stack-name $STACK --template-file cfn/stack.yaml \
-  --parameter-overrides DeployApp=true KeyName=$KEY EnableContainers=$([ -n "$IMAGE" ] && echo true || echo false) ${IMAGE:+ImageUri=$IMAGE} --no-fail-on-empty-changeset
+  --parameter-overrides DeployApp=true KeyName=$KEY IamMode=$IAM_MODE EnableContainers=$([ -n "$IMAGE" ] && echo true || echo false) ${IMAGE:+ImageUri=$IMAGE} --no-fail-on-empty-changeset $CAPS
 ALB=$(out AlbUrl); FURL=$(out FunctionUrl); ASG=$(out AutoScalingGroup)
 aws lambda add-permission --function-name cs489-llm-router --statement-id url-invoke --action lambda:InvokeFunction \
   --principal '*' >/dev/null 2>&1 || true
