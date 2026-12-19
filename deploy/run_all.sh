@@ -28,6 +28,8 @@ echo "== account $ACCOUNT  stack $STACK  key pair $KEY  run $RUN"
 
 out() { aws cloudformation describe-stacks --stack-name $STACK --query "Stacks[0].Outputs[?OutputKey=='$1'].OutputValue" --output text; }
 
+ST=$(aws cloudformation describe-stacks --stack-name $STACK --query 'Stacks[0].StackStatus' --output text 2>/dev/null || true)
+if [ "$ST" = "ROLLBACK_COMPLETE" ]; then aws cloudformation delete-stack --stack-name $STACK; aws cloudformation wait stack-delete-complete --stack-name $STACK; fi
 echo "== [1] CloudFormation phase 1: network, storage, monitoring"
 aws cloudformation deploy --stack-name $STACK --template-file cfn/stack.yaml \
   --parameter-overrides DeployApp=false KeyName=$KEY IamMode=$IAM_MODE --no-fail-on-empty-changeset $CAPS
