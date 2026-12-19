@@ -238,6 +238,7 @@ Resources:
 
 
   # ---------------- IAM: least-privilege roles and one IAM user per member (IamMode=own) ----------------
+  # (members get their policies directly: this account's organization SCP denies iam:CreateGroup)
   TrainerRole:
     Type: AWS::IAM::Role
     Condition: OwnIam
@@ -375,11 +376,11 @@ Resources:
               - Effect: Allow
                 Action: s3:GetObject
                 Resource: !Sub arn:aws:s3:::cs489-router-${AWS::AccountId}-${AWS::Region}/models/router/*
-  TeamGroup:
-    Type: AWS::IAM::Group
+  UserMohamed:
+    Type: AWS::IAM::User
     Condition: OwnIam
     Properties:
-      GroupName: cs489-team
+      UserName: cs489-mohamed-246813
       ManagedPolicyArns: [arn:aws:iam::aws:policy/ReadOnlyAccess]
       Policies:
         - PolicyName: cs489-project-operator
@@ -400,19 +401,32 @@ Resources:
                 Effect: Allow
                 Action: [autoscaling:SetDesiredCapacity, ecs:UpdateService]
                 Resource: "*"
-  UserMohamed:
-    Type: AWS::IAM::User
-    Condition: OwnIam
-    Properties:
-      UserName: cs489-mohamed-246813
-      Groups: [!Ref TeamGroup]
       Tags: [{Key: Member, Value: Mohamed Ramadan Sobhi}, {Key: StudentID, Value: "246813"}]
   UserYasmin:
     Type: AWS::IAM::User
     Condition: OwnIam
     Properties:
       UserName: cs489-yasmin-247057
-      Groups: [!Ref TeamGroup]
+      ManagedPolicyArns: [arn:aws:iam::aws:policy/ReadOnlyAccess]
+      Policies:
+        - PolicyName: cs489-project-operator
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Sid: OperateOurStack
+                Effect: Allow
+                Action: [cloudformation:UpdateStack, cloudformation:CreateChangeSet, cloudformation:ExecuteChangeSet, cloudformation:DescribeStackEvents]
+                Resource: !Sub arn:aws:cloudformation:${AWS::Region}:${AWS::AccountId}:stack/cs489-router/*
+              - Sid: WriteResultsAndCode
+                Effect: Allow
+                Action: [s3:PutObject]
+                Resource:
+                  - !Sub arn:aws:s3:::cs489-router-${AWS::AccountId}-${AWS::Region}/code/*
+                  - !Sub arn:aws:s3:::cs489-router-${AWS::AccountId}-${AWS::Region}/results/*
+              - Sid: ScaleTheRouter
+                Effect: Allow
+                Action: [autoscaling:SetDesiredCapacity, ecs:UpdateService]
+                Resource: "*"
       Tags: [{Key: Member, Value: Yasmin Hamada}, {Key: StudentID, Value: "247057"}]
 
   # ---------------- Container registry ----------------
