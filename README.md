@@ -62,7 +62,7 @@ curl -X POST "$FUNCTION_URL"  -H 'Content-Type: application/json' -d '{"prompt":
 
 Clean up: `aws cloudformation delete-stack --stack-name cs489-router` (the bucket is retained; empty it first to delete it).
 
-## Results (test split, 5,470 prompts; earlier AWS run 20261212T170337Z in `results/`)
+## Results (test split, 5,470 prompts; identical in runs 20261212T170337Z and 20261219T093708Z)
 | Approach | Quality | Cost per 1k queries |
 |---|---|---|
 | Always GPT-4 | 0.780 | $3.30 |
@@ -71,6 +71,15 @@ Clean up: `aws cloudformation delete-stack --stack-name cs489-router` (the bucke
 | **Router – Balanced** | **0.779** | **$1.98 (−40%)** |
 | **Router – Quality mode** | **0.783** | **$2.84 (−14%)** |
 | Oracle (upper bound) | 0.910 | $0.24 |
+
+Cloud performance (run 20261219T093708Z, details in `results/aws_run_20261219T093708Z/summary.md`):
+
+| Serving path | p50 latency | p95 latency | Throughput, 8 clients | Router cost per 1k queries |
+|---|---|---|---|---|
+| ALB + Auto Scaling group (2 x t3.micro) | 6.9 ms | 12.2 ms | 461 req/s | $0.00003 |
+| Lambda + Function URL (512 MB) | 31.7 ms | 39.9 ms | 115 req/s | $0.0002 |
+
+Under 24 concurrent clients for 10 minutes, the Auto Scaling group grew from 2 to 4 instances and median latency fell from 32 ms to 15 ms.
 
 Reproducibility: seed 42 for the split and the random baseline; λ and the ridge α are chosen on validation only;
 the test split is used once. Library versions and timings are written to `metrics.json` and `job_timing.json`.
