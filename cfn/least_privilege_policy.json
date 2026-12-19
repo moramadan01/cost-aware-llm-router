@@ -1,0 +1,25 @@
+{
+  "Version": "2012-10-17",
+  "Statement": [
+    {
+      "Sid": "RouterReadsModelOnly",
+      "Effect": "Allow",
+      "Action": ["s3:GetObject"],
+      "Resource": ["arn:aws:s3:::cs489-router-ACCOUNT_ID-us-east-1/models/router/*", "arn:aws:s3:::cs489-router-ACCOUNT_ID-us-east-1/code/app.tgz"]
+    },
+    {
+      "Sid": "TrainerReadsDataWritesResults",
+      "Effect": "Allow",
+      "Action": ["s3:GetObject", "s3:PutObject"],
+      "Resource": ["arn:aws:s3:::cs489-router-ACCOUNT_ID-us-east-1/raw/*", "arn:aws:s3:::cs489-router-ACCOUNT_ID-us-east-1/code/*",
+                   "arn:aws:s3:::cs489-router-ACCOUNT_ID-us-east-1/processed/*", "arn:aws:s3:::cs489-router-ACCOUNT_ID-us-east-1/models/*",
+                   "arn:aws:s3:::cs489-router-ACCOUNT_ID-us-east-1/results/*"]
+    },
+    {
+      "Sid": "WriteOwnLogs",
+      "Effect": "Allow",
+      "Action": ["logs:CreateLogStream", "logs:PutLogEvents", "logs:DescribeLogStreams"],
+      "Resource": ["arn:aws:logs:us-east-1:ACCOUNT_ID:log-group:/cs489/*", "arn:aws:logs:us-east-1:ACCOUNT_ID:log-group:/aws/lambda/cs489-llm-router:*"]
+    }
+  ]
+}

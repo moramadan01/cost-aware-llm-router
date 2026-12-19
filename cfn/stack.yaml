@@ -1,0 +1,450 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Description: >
+  CS489 cost-aware LLM router. Own VPC across two Availability Zones (public and private subnets,
+  internet gateway, NAT gateway, S3 gateway endpoint), versioned private S3 bucket, router served by
+  EC2 instances in an Auto Scaling group behind an Application Load Balancer, the same router on
+  AWS Lambda with a Function URL, a CloudWatch dashboard, log groups and alarms.
+  IAM roles are the AWS Academy LabRole / LabInstanceProfile (the sandbox does not allow creating roles).
+
+Parameters:
+  DeployApp:
+    Type: String
+    AllowedValues: ["true", "false"]
+    Default: "false"
+    Description: false = network, storage and monitoring only (before training); true = also ALB, Auto Scaling group and Lambda.
+  KeyName:
+    Type: String
+    Default: ""
+    Description: EC2 key pair for the app instances (no SSH port is opened; kept for break-glass access only).
+  AppInstanceType:
+    Type: String
+    Default: t3.micro
+    AllowedValues: [t3.micro, t3.small, t2.micro]
+  LatestAmiId:
+    Type: AWS::SSM::Parameter::Value<AWS::EC2::Image::Id>
+    Default: /aws/service/ami-amazon-linux-latest/al2023-ami-kernel-default-x86_64
+  InstanceProfileName:
+    Type: String
+    Default: LabInstanceProfile
+  LambdaRoleName:
+    Type: String
+    Default: LabRole
+
+Conditions:
+  App: !Equals [!Ref DeployApp, "true"]
+  HasKey: !Not [!Equals [!Ref KeyName, ""]]
+
+Resources:
+  # ---------------- Network ----------------
+  Vpc:
+    Type: AWS::EC2::VPC
+    Properties:
+      CidrBlock: 10.0.0.0/16
+      EnableDnsSupport: true
+      EnableDnsHostnames: true
+      Tags: [{Key: Name, Value: cs489-router-vpc}]
+  InternetGateway:
+    Type: AWS::EC2::InternetGateway
+    Properties:
+      Tags: [{Key: Name, Value: cs489-router-igw}]
+  GatewayAttachment:
+    Type: AWS::EC2::VPCGatewayAttachment
+    Properties: {VpcId: !Ref Vpc, InternetGatewayId: !Ref InternetGateway}
+  PublicSubnet1:
+    Type: AWS::EC2::Subnet
+    Properties:
+      VpcId: !Ref Vpc
+      CidrBlock: 10.0.0.0/24
+      AvailabilityZone: !Select [0, !GetAZs ""]
+      MapPublicIpOnLaunch: true
+      Tags: [{Key: Name, Value: cs489-public-1}]
+  PublicSubnet2:
+    Type: AWS::EC2::Subnet
+    Properties:
+      VpcId: !Ref Vpc
+      CidrBlock: 10.0.2.0/24
+      AvailabilityZone: !Select [1, !GetAZs ""]
+      MapPublicIpOnLaunch: true
+      Tags: [{Key: Name, Value: cs489-public-2}]
+  PrivateSubnet1:
+    Type: AWS::EC2::Subnet
+    Properties:
+      VpcId: !Ref Vpc
+      CidrBlock: 10.0.1.0/24
+      AvailabilityZone: !Select [0, !GetAZs ""]
+      Tags: [{Key: Name, Value: cs489-private-1}]
+  PrivateSubnet2:
+    Type: AWS::EC2::Subnet
+    Properties:
+      VpcId: !Ref Vpc
+      CidrBlock: 10.0.3.0/24
+      AvailabilityZone: !Select [1, !GetAZs ""]
+      Tags: [{Key: Name, Value: cs489-private-2}]
+  NatEip:
+    Type: AWS::EC2::EIP
+    DependsOn: GatewayAttachment
+    Properties: {Domain: vpc}
+  NatGateway:
+    Type: AWS::EC2::NatGateway
+    Properties:
+      AllocationId: !GetAtt NatEip.AllocationId
+      SubnetId: !Ref PublicSubnet1
+      Tags: [{Key: Name, Value: cs489-nat}]
+  PublicRouteTable:
+    Type: AWS::EC2::RouteTable
+    Properties:
+      VpcId: !Ref Vpc
+      Tags: [{Key: Name, Value: cs489-public-rt}]
+  PublicDefaultRoute:
+    Type: AWS::EC2::Route
+    DependsOn: GatewayAttachment
+    Properties: {RouteTableId: !Ref PublicRouteTable, DestinationCidrBlock: 0.0.0.0/0, GatewayId: !Ref InternetGateway}
+  PublicAssoc1:
+    Type: AWS::EC2::SubnetRouteTableAssociation
+    Properties: {SubnetId: !Ref PublicSubnet1, RouteTableId: !Ref PublicRouteTable}
+  PublicAssoc2:
+    Type: AWS::EC2::SubnetRouteTableAssociation
+    Properties: {SubnetId: !Ref PublicSubnet2, RouteTableId: !Ref PublicRouteTable}
+  PrivateRouteTable:
+    Type: AWS::EC2::RouteTable
+    Properties:
+      VpcId: !Ref Vpc
+      Tags: [{Key: Name, Value: cs489-private-rt}]
+  PrivateDefaultRoute:
+    Type: AWS::EC2::Route
+    Properties: {RouteTableId: !Ref PrivateRouteTable, DestinationCidrBlock: 0.0.0.0/0, NatGatewayId: !Ref NatGateway}
+  PrivateAssoc1:
+    Type: AWS::EC2::SubnetRouteTableAssociation
+    Properties: {SubnetId: !Ref PrivateSubnet1, RouteTableId: !Ref PrivateRouteTable}
+  PrivateAssoc2:
+    Type: AWS::EC2::SubnetRouteTableAssociation
+    Properties: {SubnetId: !Ref PrivateSubnet2, RouteTableId: !Ref PrivateRouteTable}
+  S3Endpoint:
+    Type: AWS::EC2::VPCEndpoint
+    Properties:
+      VpcId: !Ref Vpc
+      ServiceName: !Sub com.amazonaws.${AWS::Region}.s3
+      VpcEndpointType: Gateway
+      RouteTableIds: [!Ref PrivateRouteTable, !Ref PublicRouteTable]
+
+  AlbSecurityGroup:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupDescription: ALB - HTTP 80 from the internet only
+      VpcId: !Ref Vpc
+      SecurityGroupIngress:
+        - {IpProtocol: tcp, FromPort: 80, ToPort: 80, CidrIp: 0.0.0.0/0, Description: public HTTP to the router}
+      Tags: [{Key: Name, Value: cs489-alb-sg}]
+  AppSecurityGroup:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupDescription: Router instances - port 8080 from the ALB security group only, no SSH
+      VpcId: !Ref Vpc
+      SecurityGroupIngress:
+        - {IpProtocol: tcp, FromPort: 8080, ToPort: 8080, SourceSecurityGroupId: !Ref AlbSecurityGroup, Description: ALB to router}
+      Tags: [{Key: Name, Value: cs489-app-sg}]
+  TrainerSecurityGroup:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupDescription: Training job - no inbound rules at all, outbound via NAT and S3 endpoint
+      VpcId: !Ref Vpc
+      Tags: [{Key: Name, Value: cs489-trainer-sg}]
+
+  # ---------------- Storage ----------------
+  DataBucket:
+    Type: AWS::S3::Bucket
+    DeletionPolicy: Retain
+    UpdateReplacePolicy: Retain
+    Properties:
+      BucketName: !Sub cs489-router-${AWS::AccountId}-${AWS::Region}
+      VersioningConfiguration: {Status: Enabled}
+      BucketEncryption:
+        ServerSideEncryptionConfiguration:
+          - ServerSideEncryptionByDefault: {SSEAlgorithm: AES256}
+      PublicAccessBlockConfiguration:
+        BlockPublicAcls: true
+        IgnorePublicAcls: true
+        BlockPublicPolicy: true
+        RestrictPublicBuckets: true
+      LifecycleConfiguration:
+        Rules:
+          - Id: expire-old-versions
+            Status: Enabled
+            NoncurrentVersionExpiration: {NoncurrentDays: 30}
+          - Id: raw-to-infrequent-access
+            Status: Enabled
+            Prefix: raw/
+            Transitions: [{StorageClass: STANDARD_IA, TransitionInDays: 30}]
+      Tags: [{Key: Project, Value: CS489}]
+
+  # ---------------- Monitoring ----------------
+  AlarmTopic:
+    Type: AWS::SNS::Topic
+    Properties: {TopicName: cs489-router-alarms}
+  AppLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties: {LogGroupName: /cs489/router-app, RetentionInDays: 14}
+  TrainerLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties: {LogGroupName: /cs489/trainer, RetentionInDays: 14}
+
+  # ---------------- Application (after training) ----------------
+  AppLaunchTemplate:
+    Type: AWS::EC2::LaunchTemplate
+    Condition: App
+    Properties:
+      LaunchTemplateName: cs489-router-lt
+      LaunchTemplateData:
+        ImageId: !Ref LatestAmiId
+        InstanceType: !Ref AppInstanceType
+        KeyName: !If [HasKey, !Ref KeyName, !Ref "AWS::NoValue"]
+        IamInstanceProfile: {Name: !Ref InstanceProfileName}
+        SecurityGroupIds: [!Ref AppSecurityGroup]
+        Monitoring: {Enabled: true}
+        MetadataOptions: {HttpTokens: required, HttpEndpoint: enabled}
+        BlockDeviceMappings:
+          - DeviceName: /dev/xvda
+            Ebs: {VolumeSize: 8, VolumeType: gp3, Encrypted: true, DeleteOnTermination: true}
+        TagSpecifications:
+          - ResourceType: instance
+            Tags: [{Key: Name, Value: cs489-router-web}, {Key: Project, Value: CS489}]
+        UserData:
+          Fn::Base64: !Sub |
+            #!/bin/bash
+            set -x
+            exec > >(tee /var/log/cs489-userdata.log) 2>&1
+            dnf install -y python3-pip amazon-cloudwatch-agent
+            pip3 install --quiet boto3
+            mkdir -p /opt/router && cd /opt/router
+            aws s3 cp s3://${DataBucket}/code/app.tgz . && tar -xzf app.tgz
+            cat > /opt/aws/amazon-cloudwatch-agent/etc/amazon-cloudwatch-agent.json <<'CW'
+            {"logs":{"logs_collected":{"files":{"collect_list":[
+              {"file_path":"/var/log/router-app.log","log_group_name":"/cs489/router-app","log_stream_name":"{instance_id}"},
+              {"file_path":"/var/log/cs489-userdata.log","log_group_name":"/cs489/router-app","log_stream_name":"{instance_id}-setup"}]}}}}
+            CW
+            /opt/aws/amazon-cloudwatch-agent/bin/amazon-cloudwatch-agent-ctl -a fetch-config -m ec2 -s -c file:/opt/aws/amazon-cloudwatch-agent/etc/amazon-cloudwatch-agent.json || true
+            cat > /etc/systemd/system/router.service <<SVC
+            [Unit]
+            Description=CS489 LLM router
+            After=network-online.target
+            [Service]
+            Environment=MODEL_BUCKET=${DataBucket}
+            Environment=MODEL_PREFIX=models/router/
+            WorkingDirectory=/opt/router
+            ExecStart=/usr/bin/python3 /opt/router/server.py --port 8080 --log /var/log/router-app.log
+            Restart=always
+            [Install]
+            WantedBy=multi-user.target
+            SVC
+            systemctl daemon-reload && systemctl enable --now router
+
+  AppTargetGroup:
+    Type: AWS::ElasticLoadBalancingV2::TargetGroup
+    Condition: App
+    Properties:
+      Name: cs489-router-tg
+      VpcId: !Ref Vpc
+      Protocol: HTTP
+      Port: 8080
+      TargetType: instance
+      HealthCheckPath: /health
+      HealthCheckIntervalSeconds: 15
+      HealthyThresholdCount: 2
+      UnhealthyThresholdCount: 3
+      TargetGroupAttributes:
+        - {Key: deregistration_delay.timeout_seconds, Value: "30"}
+  AppLoadBalancer:
+    Type: AWS::ElasticLoadBalancingV2::LoadBalancer
+    Condition: App
+    Properties:
+      Name: cs489-router-alb
+      Scheme: internet-facing
+      Type: application
+      Subnets: [!Ref PublicSubnet1, !Ref PublicSubnet2]
+      SecurityGroups: [!Ref AlbSecurityGroup]
+  AppListener:
+    Type: AWS::ElasticLoadBalancingV2::Listener
+    Condition: App
+    Properties:
+      LoadBalancerArn: !Ref AppLoadBalancer
+      Port: 80
+      Protocol: HTTP
+      DefaultActions: [{Type: forward, TargetGroupArn: !Ref AppTargetGroup}]
+  AppAutoScalingGroup:
+    Type: AWS::AutoScaling::AutoScalingGroup
+    Condition: App
+    DependsOn: [PrivateDefaultRoute, PrivateAssoc1, PrivateAssoc2, S3Endpoint]
+    Properties:
+      AutoScalingGroupName: cs489-router-asg
+      LaunchTemplate:
+        LaunchTemplateId: !Ref AppLaunchTemplate
+        Version: !GetAtt AppLaunchTemplate.LatestVersionNumber
+      VPCZoneIdentifier: [!Ref PrivateSubnet1, !Ref PrivateSubnet2]
+      MinSize: "2"
+      MaxSize: "4"
+      DesiredCapacity: "2"
+      TargetGroupARNs: [!Ref AppTargetGroup]
+      HealthCheckType: ELB
+      HealthCheckGracePeriod: 240
+      MetricsCollection: [{Granularity: 1Minute}]
+      Tags:
+        - {Key: Name, Value: cs489-router-web, PropagateAtLaunch: true}
+  AppScalingPolicy:
+    Type: AWS::AutoScaling::ScalingPolicy
+    Condition: App
+    DependsOn: AppListener
+    Properties:
+      AutoScalingGroupName: !Ref AppAutoScalingGroup
+      PolicyType: TargetTrackingScaling
+      EstimatedInstanceWarmup: 120
+      TargetTrackingConfiguration:
+        TargetValue: 1200
+        PredefinedMetricSpecification:
+          PredefinedMetricType: ALBRequestCountPerTarget
+          ResourceLabel: !Sub ${AppLoadBalancer.LoadBalancerFullName}/${AppTargetGroup.TargetGroupFullName}
+
+  RouterFunctionLogGroup:
+    Type: AWS::Logs::LogGroup
+    Condition: App
+    Properties: {LogGroupName: /aws/lambda/cs489-llm-router, RetentionInDays: 14}
+  RouterFunction:
+    Type: AWS::Lambda::Function
+    Condition: App
+    DependsOn: RouterFunctionLogGroup
+    Properties:
+      FunctionName: cs489-llm-router
+      Runtime: python3.12
+      Handler: handler.lambda_handler
+      Role: !Sub arn:aws:iam::${AWS::AccountId}:role/${LambdaRoleName}
+      MemorySize: 512
+      Timeout: 15
+      Code: {S3Bucket: !Ref DataBucket, S3Key: code/lambda_router.zip}
+      Environment:
+        Variables: {MODEL_BUCKET: !Ref DataBucket, MODEL_PREFIX: models/router/}
+      Tags: [{Key: Project, Value: CS489}]
+  RouterFunctionUrl:
+    Type: AWS::Lambda::Url
+    Condition: App
+    Properties: {TargetFunctionArn: !GetAtt RouterFunction.Arn, AuthType: NONE}
+  RouterFunctionUrlPermission:
+    Type: AWS::Lambda::Permission
+    Condition: App
+    Properties:
+      FunctionName: !Ref RouterFunction
+      Action: lambda:InvokeFunctionUrl
+      Principal: "*"
+      FunctionUrlAuthType: NONE
+
+  Alarm5xx:
+    Type: AWS::CloudWatch::Alarm
+    Condition: App
+    Properties:
+      AlarmName: cs489-router-alb-5xx
+      AlarmDescription: Router returned server errors through the load balancer
+      Namespace: AWS/ApplicationELB
+      MetricName: HTTPCode_Target_5XX_Count
+      Dimensions: [{Name: LoadBalancer, Value: !GetAtt AppLoadBalancer.LoadBalancerFullName}]
+      Statistic: Sum
+      Period: 60
+      EvaluationPeriods: 3
+      Threshold: 5
+      ComparisonOperator: GreaterThanThreshold
+      TreatMissingData: notBreaching
+      AlarmActions: [!Ref AlarmTopic]
+  AlarmUnhealthy:
+    Type: AWS::CloudWatch::Alarm
+    Condition: App
+    Properties:
+      AlarmName: cs489-router-unhealthy-hosts
+      AlarmDescription: At least one router instance failed its health check
+      Namespace: AWS/ApplicationELB
+      MetricName: UnHealthyHostCount
+      Dimensions:
+        - {Name: LoadBalancer, Value: !GetAtt AppLoadBalancer.LoadBalancerFullName}
+        - {Name: TargetGroup, Value: !GetAtt AppTargetGroup.TargetGroupFullName}
+      Statistic: Maximum
+      Period: 60
+      EvaluationPeriods: 2
+      Threshold: 0
+      ComparisonOperator: GreaterThanThreshold
+      TreatMissingData: notBreaching
+      AlarmActions: [!Ref AlarmTopic]
+  AlarmLatency:
+    Type: AWS::CloudWatch::Alarm
+    Condition: App
+    Properties:
+      AlarmName: cs489-router-p95-latency
+      AlarmDescription: p95 router response time above 250 ms
+      Namespace: AWS/ApplicationELB
+      MetricName: TargetResponseTime
+      Dimensions: [{Name: LoadBalancer, Value: !GetAtt AppLoadBalancer.LoadBalancerFullName}]
+      ExtendedStatistic: p95
+      Period: 60
+      EvaluationPeriods: 3
+      Threshold: 0.25
+      ComparisonOperator: GreaterThanThreshold
+      TreatMissingData: notBreaching
+      AlarmActions: [!Ref AlarmTopic]
+  AlarmLambdaErrors:
+    Type: AWS::CloudWatch::Alarm
+    Condition: App
+    Properties:
+      AlarmName: cs489-router-lambda-errors
+      AlarmDescription: Lambda router errors
+      Namespace: AWS/Lambda
+      MetricName: Errors
+      Dimensions: [{Name: FunctionName, Value: !Ref RouterFunction}]
+      Statistic: Sum
+      Period: 60
+      EvaluationPeriods: 1
+      Threshold: 0
+      ComparisonOperator: GreaterThanThreshold
+      TreatMissingData: notBreaching
+      AlarmActions: [!Ref AlarmTopic]
+  Dashboard:
+    Type: AWS::CloudWatch::Dashboard
+    Condition: App
+    Properties:
+      DashboardName: cs489-router
+      DashboardBody: !Sub
+        - |
+          {"widgets":[
+           {"type":"metric","x":0,"y":0,"width":12,"height":6,"properties":{"title":"ALB requests per minute","region":"${AWS::Region}","stat":"Sum","period":60,
+            "metrics":[["AWS/ApplicationELB","RequestCount","LoadBalancer","${Lb}"]]}},
+           {"type":"metric","x":12,"y":0,"width":12,"height":6,"properties":{"title":"Instances in service (Auto Scaling)","region":"${AWS::Region}","stat":"Average","period":60,
+            "metrics":[["AWS/AutoScaling","GroupInServiceInstances","AutoScalingGroupName","${Asg}"],[".","GroupDesiredCapacity",".","."]]}},
+           {"type":"metric","x":0,"y":6,"width":12,"height":6,"properties":{"title":"Router response time p50 / p95 (s)","region":"${AWS::Region}","period":60,
+            "metrics":[["AWS/ApplicationELB","TargetResponseTime","LoadBalancer","${Lb}",{"stat":"p50"}],["...",{"stat":"p95"}]]}},
+           {"type":"metric","x":12,"y":6,"width":12,"height":6,"properties":{"title":"EC2 CPU (Auto Scaling group)","region":"${AWS::Region}","stat":"Average","period":60,
+            "metrics":[["AWS/EC2","CPUUtilization","AutoScalingGroupName","${Asg}"]]}},
+           {"type":"metric","x":0,"y":12,"width":12,"height":6,"properties":{"title":"Healthy / unhealthy targets","region":"${AWS::Region}","stat":"Maximum","period":60,
+            "metrics":[["AWS/ApplicationELB","HealthyHostCount","TargetGroup","${Tg}","LoadBalancer","${Lb}"],[".","UnHealthyHostCount",".",".",".","."]]}},
+           {"type":"metric","x":12,"y":12,"width":12,"height":6,"properties":{"title":"Lambda router: invocations, errors, duration","region":"${AWS::Region}","period":60,
+            "metrics":[["AWS/Lambda","Invocations","FunctionName","${Fn}",{"stat":"Sum"}],[".","Errors",".",".",{"stat":"Sum"}],[".","Duration",".",".",{"stat":"Average","yAxis":"right"}]]}},
+           {"type":"alarm","x":0,"y":18,"width":24,"height":3,"properties":{"title":"Alarms","alarms":["${A1}","${A2}","${A3}","${A4}"]}}
+          ]}
+        - Lb: !GetAtt AppLoadBalancer.LoadBalancerFullName
+          Tg: !GetAtt AppTargetGroup.TargetGroupFullName
+          Asg: !Ref AppAutoScalingGroup
+          Fn: !Ref RouterFunction
+          A1: !GetAtt Alarm5xx.Arn
+          A2: !GetAtt AlarmUnhealthy.Arn
+          A3: !GetAtt AlarmLatency.Arn
+          A4: !GetAtt AlarmLambdaErrors.Arn
+
+Outputs:
+  BucketName: {Value: !Ref DataBucket}
+  VpcId: {Value: !Ref Vpc}
+  PrivateSubnet1: {Value: !Ref PrivateSubnet1}
+  PrivateSubnet2: {Value: !Ref PrivateSubnet2}
+  TrainerSecurityGroup: {Value: !Ref TrainerSecurityGroup}
+  AlarmTopicArn: {Value: !Ref AlarmTopic}
+  AlbUrl:
+    Condition: App
+    Value: !Sub http://${AppLoadBalancer.DNSName}
+  FunctionUrl:
+    Condition: App
+    Value: !GetAtt RouterFunctionUrl.FunctionUrl
+  AutoScalingGroup:
+    Condition: App
+    Value: !Ref AppAutoScalingGroup
