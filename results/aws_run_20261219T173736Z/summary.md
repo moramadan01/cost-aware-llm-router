@@ -33,5 +33,5 @@ Lambda: 145 requests got HTTP 429 (concurrency limit 10) and were retried by the
 
 ## Auto Scaling
 17:51:23 UTC: target-tracking alarm `TargetTracking-cs489-router-asg-AlarmHigh` changed desired capacity 2 -> 4;
-both instances in service at 17:53:39. A second 8-minute load (16 clients) held ~400 req/s at ~25 ms median on 2 instances;
-the alarm was still in ALARM from the first run, so it did not fire again.
+both instances in service at 17:53:39. After resetting to 2, the 8-minute soak (16 clients, 159,263 requests, ~400 req/s) raised desired capacity to 4 again
+after ~5.5 min; 4 instances served from ~6.7 min and median latency fell from ~26 ms to ~21 ms.
