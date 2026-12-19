@@ -4,6 +4,11 @@ set -x
 exec > >(tee /var/log/cs489-job.log) 2>&1
 BUCKET=__BUCKET__; RUN=__RUN__
 T0=$(date +%s)
+dnf install -y amazon-cloudwatch-agent
+cat > /opt/aws/amazon-cloudwatch-agent/etc/amazon-cloudwatch-agent.json <<'CW'
+{"logs":{"logs_collected":{"files":{"collect_list":[{"file_path":"/var/log/cs489-job.log","log_group_name":"/cs489/trainer","log_stream_name":"{instance_id}"}]}}}}
+CW
+/opt/aws/amazon-cloudwatch-agent/bin/amazon-cloudwatch-agent-ctl -a fetch-config -m ec2 -s -c file:/opt/aws/amazon-cloudwatch-agent/etc/amazon-cloudwatch-agent.json || true
 python3 -m venv /opt/venv
 /opt/venv/bin/pip install --quiet "numpy==2.0.2" "scipy==1.13.1" "pandas==2.2.3" "scikit-learn==1.6.1" "matplotlib==3.9.4"
 mkdir -p /opt/job && cd /opt/job
@@ -25,4 +30,5 @@ aws s3 cp /opt/job/results/router_weights.bin s3://$BUCKET/models/router/router_
 aws s3 cp /opt/job/results/router_meta.json s3://$BUCKET/models/router/router_meta.json
 aws s3 cp /var/log/cs489-job.log s3://$BUCKET/results/$RUN/ec2_job.log
 echo done | aws s3 cp - s3://$BUCKET/results/$RUN/_DONE
+sleep 20
 shutdown -h now
